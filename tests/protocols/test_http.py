@@ -597,6 +597,29 @@ async def test_chunked_encoding_head_request(http_protocol_cls: type[HTTPProtoco
     assert not protocol.transport.is_closing()
 
 
+async def test_http10_streaming_response_not_chunked(http_protocol_cls: type[HTTPProtocol]):
+    """RFC 9112 section 6.1: a server MUST NOT send chunked transfer coding to an HTTP/1.0 client.
+
+    A streaming response without Content-Length must fall back to close-delimited framing,
+    matching the h11 implementation. Regression for https://github.com/encode/uvicorn/issues/3255.
+    """
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        assert scope["type"] == "http"
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"Hello, ", "more_body": True})
+        await send({"type": "http.response.body", "body": b"world!", "more_body": False})
+
+    protocol = get_connected_protocol(app, http_protocol_cls)
+    protocol.data_received(HTTP10_GET_REQUEST)
+    await protocol.loop.run_one()
+    assert b"HTTP/1.1 200 OK" in protocol.transport.buffer
+    assert b"transfer-encoding: chunked" not in protocol.transport.buffer.lower()
+    assert b"Hello, world!" in protocol.transport.buffer
+    assert b"connection: close" in protocol.transport.buffer.lower()
+    assert protocol.transport.is_closing()
+
+
 async def test_pipelined_requests(http_protocol_cls: type[HTTPProtocol]):
     app = Response("Hello, world", media_type="text/plain")
 
