@@ -419,7 +419,9 @@ class RequestResponseCycle:
         self.response_started = False
         self.response_complete = False
         self.chunked_encoding: bool | None = None
-        self.expected_content_length = 0
+        # Expected body length, or None for close-delimited responses
+        # (HTTP/1.0 without a Content-Length), where the length is unknown.
+        self.expected_content_length: int | None = 0
 
     # ASGI exception wrapper
     async def run_asgi(self, app: ASGI3Application) -> None:
@@ -522,8 +524,16 @@ class RequestResponseCycle:
 
             if self.chunked_encoding is None and self.scope["method"] != "HEAD" and status_code not in (204, 304):
                 # Neither content-length nor transfer-encoding specified
-                self.chunked_encoding = True
-                content.append(b"transfer-encoding: chunked\r\n")
+                if self.scope["http_version"] == "1.0":
+                    # RFC 9112 section 6.1: a server MUST NOT send chunked
+                    # transfer coding to an HTTP/1.0 client. Fall back to
+                    # close-delimited framing; the connection is already
+                    # non-keep-alive for HTTP/1.0 (see `on_headers_complete`).
+                    self.chunked_encoding = False
+                    self.expected_content_length = None
+                else:
+                    self.chunked_encoding = True
+                    content.append(b"transfer-encoding: chunked\r\n")
 
             content.append(b"\r\n")
             self.transport.write(b"".join(content))
@@ -547,17 +557,21 @@ class RequestResponseCycle:
                 if not more_body:
                     content.append(b"0\r\n\r\n")
                 self.transport.write(b"".join(content))
-            else:
+            elif self.expected_content_length is not None:
                 num_bytes = len(body)
                 if num_bytes > self.expected_content_length:
                     raise RuntimeError("Response content longer than Content-Length")
                 else:
                     self.expected_content_length -= num_bytes
                 self.transport.write(body)
+            else:
+                # Close-delimited response (HTTP/1.0 without Content-Length):
+                # the body length is unknown, framing ends at connection close.
+                self.transport.write(body)
 
             # Handle response completion
             if not more_body:
-                if self.expected_content_length != 0:
+                if self.expected_content_length is not None and self.expected_content_length != 0:
                     raise RuntimeError("Response content shorter than Content-Length")
                 self.response_complete = True
                 self.message_event.set()
